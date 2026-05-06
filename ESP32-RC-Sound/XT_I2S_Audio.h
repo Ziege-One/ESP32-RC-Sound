@@ -178,6 +178,7 @@ public:
 								 // near the end of the file. i.e. we can't read beyond the file.
 
 	// bool RepeatForever;						// if true repeats forever, if true value for repeat below ignored
+	bool FileOK;						// if true File ist Load from SD is ok
 
 	uint16_t SampleRate;
 	uint8_t BytesPerSample; // i.e. 1,2 4 etc. if stereo and 2 bytes per sample this would be 4
@@ -237,6 +238,7 @@ public:
 	void Play(XT_PlayListItem_Class *Sound, bool Mix);
 	void Play(XT_PlayListItem_Class *Sound, bool Mix, int16_t TheVolume);
 	void StopAllSounds();
+	void Stop(XT_PlayListItem_Class *Sound);
 	bool AlreadyPlaying(XT_PlayListItem_Class *Item);
 	void RemoveFromPlayList(XT_PlayListItem_Class *ItemToRemove);
 };
