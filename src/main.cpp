@@ -31,17 +31,11 @@
 
 // ======== ESP32-RC-Sound =======================================
 
-/* Boardversion
-ESP32                                         3.3.8
- */
-
-/* Installierte Bibliotheken
-Bolder Flight Systems SBUS                    8.1.4
-CRSF_ESP32                                    https://github.com/Ziege-One/CRSF_ESP32
- */
-
 #include <Arduino.h>
-#include "XT_I2S_Audio.h"
+#include <SD.h>
+#include <LittleFS.h>
+#include "driver/gpio.h"      // gpio_get_level() fuer die ISR
+#include "I2S_Audio.h"
 #include <WiFi.h>             // WLAN-Funktionalität für ESP32
 #include "sbus.h"
 #include "crsf_esp32.h"       // CRSF-Protokoll (Crossfire) für serielle Übertragung
@@ -49,8 +43,25 @@ CRSF_ESP32                                    https://github.com/Ziege-One/CRSF_
 #include "config.h"           // Eigene Konfigurationsdatei (Version, Pins, Optionen)
 #include "WebServerManager.h" // Webseite 
 
+// Forward declarations for functions used before their definitions.
+void Config();
+void SDCardInit();
+void LoadFiles();
+void ebenenFunction();
+void einkanalFunction(uint16_t channel);
+void einkanalFunctionCRSF();
+float floatMap(float x, float in_min, float in_max, float out_min, float out_max);
+int pwmPulse(int idx);
+void pwmAttach(int idx);
+void pwmAttachConfigured();
+float ramp_throttle(float throttle_new);
+bool soundsIdle();
+bool releaseSoundFiles();
+void applySoundFiles();
+uint8_t compressSwitches(uint16_t state);
+
 // Software Version
-uint16_t Version = 41;        // 101 entspricht 1.01
+uint16_t Version = 42;        // 101 entspricht 1.01
 char versionString[6];        // Zeichenkette zur Anzeige der Version
 
 bool Source_Start_Sound_OK[9] = {false, false, false, false, false, false, false, false, false};// Source_Start_Sound 1-9 Quellen OK (SBUS oder PWM vorhanden)
@@ -135,84 +146,81 @@ CRSF crsf;                                   // Instanz für CRSF-Protokoll (Cro
 uint16_t channel_output[16];
 
 // I2S 
-XT_I2S_Class I2SAudio(I2S_LRC, I2S_BCLK, I2S_DOUT, I2S_NUM_0);
+I2S_Class I2SAudio(I2S_LRC, I2S_BCLK, I2S_DOUT, I2S_NUM_0);
 
-// Sounds Laden 
-XT_Wav_Class Sound_loop("/loop.wav");
-XT_Wav_Class Sound_shut("/shut.wav");
-XT_Wav_Class Sound_start("/start.wav");
-XT_Wav_Class Sound1("/sound1.wav");
-XT_Wav_Class Sound2("/sound2.wav");
-XT_Wav_Class Sound3("/sound3.wav");
-XT_Wav_Class Sound4("/sound4.wav");
-XT_Wav_Class Sound5("/sound5.wav");
-XT_Wav_Class Sound6("/sound6.wav");
-XT_Wav_Class Sound7("/sound7.wav");
-XT_Wav_Class Sound8("/sound8.wav");
+// Sounds: Dateinamen kommen aus der Config (config.Sound_File[]), werden in setup() gesetzt
+Wav_Class Sound_loop("");
+Wav_Class Sound_shut("");
+Wav_Class Sound_start("");
+Wav_Class Sound1("");
+Wav_Class Sound2("");
+Wav_Class Sound3("");
+Wav_Class Sound4("");
+Wav_Class Sound5("");
+Wav_Class Sound6("");
+Wav_Class Sound7("");
+Wav_Class Sound8("");
+
+// Zuordnung wie config.Sound_File[]: 0 = Start, 1 = Loop, 2 = Shutdown, 3..10 = Sound 1..8
+Wav_Class* SoundObj[SOUND_FILE_COUNT] = {
+  &Sound_start, &Sound_loop, &Sound_shut,
+  &Sound1, &Sound2, &Sound3, &Sound4, &Sound5, &Sound6, &Sound7, &Sound8
+};
+Wav_Class* SoundSlot[8] = {
+  &Sound1, &Sound2, &Sound3, &Sound4, &Sound5, &Sound6, &Sound7, &Sound8
+};
+
+volatile bool reloadSounds = false;   // von der Webseite gesetzt: Dateien neu zuordnen/laden
 
 // PWM lesen mit Interrupt
 volatile unsigned int PWM_pulse_width[6] = {3000, 3000, 3000, 3000, 3000, 3000};  
 volatile unsigned int PWM_prev_time[6] = {0, 0, 0, 0, 0, 0}; 
 
 
-void ISR_PWM_0() {
-  if (digitalRead(Input_Pin[0])) {
+// Gueltige Pulsweite eines PWM-Eingangs (µs) oder 0, wenn kein Signal anliegt
+// (keine Flanke in den letzten 100 ms oder Pulsweite ausserhalb 500..2600 µs)
+#define PWM_TIMEOUT_US 100000UL
+int pwmPulse(int idx)
+{
+  if (idx < 0 || idx > 5) return 0;
+  unsigned int width = PWM_pulse_width[idx];
+  unsigned int last  = PWM_prev_time[idx];
+  if ((unsigned int)micros() - last > PWM_TIMEOUT_US) return 0;
+  if (width < 500 || width > 2600) return 0;
+  return width;
+}
+
+// Eine gemeinsame ISR fuer alle 6 PWM-Eingaenge, der Index kommt als Argument
+void IRAM_ATTR ISR_PWM(void *arg) {
+  const uint32_t i   = (uint32_t)(uintptr_t)arg;
+  const uint32_t now = micros();
+  if (gpio_get_level((gpio_num_t)Input_Pin[i])) {
     // Steigende Flanke → Startzeit speichern
-    PWM_prev_time[0] = micros();
+    PWM_prev_time[i] = now;
   } else {
     // Fallende Flanke → Pulsweite berechnen
-    PWM_pulse_width[0] = micros() - PWM_prev_time[0];
+    PWM_pulse_width[i] = now - PWM_prev_time[i];
   }
 }
 
-void ISR_PWM_1() {
-  if (digitalRead(Input_Pin[1])) {
-    // Steigende Flanke → Startzeit speichern
-    PWM_prev_time[1] = micros();
-  } else {
-    // Fallende Flanke → Pulsweite berechnen
-    PWM_pulse_width[1] = micros() - PWM_prev_time[1];
-  }
+// PWM-Interrupt fuer Eingang idx (0..5) einmalig aktivieren
+static bool pwmAttached[6] = {false, false, false, false, false, false};
+void pwmAttach(int idx) {
+  if (idx < 0 || idx > 5 || pwmAttached[idx]) return;
+  attachInterruptArg(digitalPinToInterrupt(Input_Pin[idx]), ISR_PWM, (void *)(uintptr_t)idx, CHANGE);
+  pwmAttached[idx] = true;
 }
 
-void ISR_PWM_2() {
-  if (digitalRead(Input_Pin[2])) {
-    // Steigende Flanke → Startzeit speichern
-    PWM_prev_time[2] = micros();
-  } else {
-    // Fallende Flanke → Pulsweite berechnen
-    PWM_pulse_width[2] = micros() - PWM_prev_time[2];
+// Alle PWM-Eingaenge aktivieren, die in der Config verwendet werden
+void pwmAttachConfigured() {
+  for (int x = 0; x <= 8; x++) {
+    const int s = config.Source_Start_Sound[x];
+    if (s >= 40 && s < 46) pwmAttach(s - 40);        // PWM Pin Low
+    else if (s >= 50 && s < 56) pwmAttach(s - 50);   // PWM Pin High
   }
-}
-
-void ISR_PWM_3() {
-  if (digitalRead(Input_Pin[3])) {
-    // Steigende Flanke → Startzeit speichern
-    PWM_prev_time[3] = micros();
-  } else {
-    // Fallende Flanke → Pulsweite berechnen
-    PWM_pulse_width[3] = micros() - PWM_prev_time[3];
-  }
-}
-
-void ISR_PWM_4() {
-  if (digitalRead(Input_Pin[4])) {
-    // Steigende Flanke → Startzeit speichern
-    PWM_prev_time[4] = micros();
-  } else {
-    // Fallende Flanke → Pulsweite berechnen
-    PWM_pulse_width[4] = micros() - PWM_prev_time[4];
-  }
-}
-
-void ISR_PWM_5() {
-  if (digitalRead(Input_Pin[5])) {
-    // Steigende Flanke → Startzeit speichern
-    PWM_prev_time[5] = micros();
-  } else {
-    // Fallende Flanke → Pulsweite berechnen
-    PWM_pulse_width[5] = micros() - PWM_prev_time[5];
-  }
+  if (config.Source_Speed_Sound_0   >= 20 && config.Source_Speed_Sound_0   < 26) pwmAttach(config.Source_Speed_Sound_0 - 20);
+  if (config.Source_Ebenen_Um_Kanal >= 20 && config.Source_Ebenen_Um_Kanal < 26) pwmAttach(config.Source_Ebenen_Um_Kanal - 20);
+  if (config.Source_Ebenen_Kanal    >= 20 && config.Source_Ebenen_Kanal    < 26) pwmAttach(config.Source_Ebenen_Kanal - 20);
 }
 
 // ======== Setup =======================================
@@ -221,7 +229,7 @@ void setup()
   Serial.begin(115200); // Used for info/debug
 
   loadConfig();    // Einstellung laden
-  
+
   // Prüfen, welches RC-System konfiguriert ist
   if (config.Einkanal_RC_System == 4) { // 4 = ELRS (CRSF-Protokoll)
     // CRSF-Schnittstelle initialisieren:
@@ -262,9 +270,15 @@ void setup()
   pinMode(Input_Pin[2], INPUT_PULLUP);    
   pinMode(Input_Pin[3], INPUT_PULLUP);    
   pinMode(Input_Pin[4], INPUT_PULLUP); 
-  pinMode(Input_Pin[5], INPUT_PULLUP); 
-  
+  pinMode(Input_Pin[5], INPUT_PULLUP);
+
+  pwmAttachConfigured();   // PWM-Interrupts einmalig aktivieren
+
   SDCardInit();
+  I2SAudio.begin();   // I2S-Treiber + Audio-Task starten (mischt ab jetzt selbststaendig)
+  for (int i = 0; i < SOUND_FILE_COUNT; i++) {
+    SoundObj[i]->FileName = config.Sound_File[i];
+  }
   LoadFiles();  // lade Wave Dateien
 
   if (!digitalRead(WifiPin)) // Setup Modus
@@ -329,7 +343,7 @@ void loop()
       }
       else
       {
-        if (config.Einkanal_mode != 999)       // Einkanal aktiviert
+        if (config.Einkanal_mode != 999 && config.Einkanal_Channel >= 0 && config.Einkanal_Channel < 16) // Einkanal aktiviert
         {
           // SBUS-Kanalwert auslesen und in interne Datenstruktur codieren
           einkanalFunction(sbus_data.ch[config.Einkanal_Channel]);             // Einkanal auswerten     
@@ -345,261 +359,61 @@ void loop()
   } 
 
   Config();                         // Einstellungen anwenden
-  
-  I2SAudio.FillBuffer();
 
   if (currentTime > 5000)  //Startup warte eben 5 Sekunden
   {
     ebenenFunction();
 
 
-  if (Sound_on[1] or Sound_on_web[1])    // Spiele Sound 1
+  // Dateien neu zuordnen, sobald nichts mehr spielt (Webseite hat Auswahl geaendert / Datei getauscht)
+  if (reloadSounds && soundsIdle())
   {
-    if (not Sound_play[1])
-    {  
-      Sound_play[1] = true;
-      Sound1.LoadWavFile();
-      Sound1.Volume = config.Volumen_Sound[1];
-      if (config.Mode_Sound[1] == 1)            // Repeat ?
-      {
-        Sound1.RepeatForever  = true;
-      }
-      I2SAudio.Play(&Sound1);
-      Sound_on_web[1] = false;   
-    }
+    applySoundFiles();
+    reloadSounds = false;
   }
-  else
-  {
-    Sound1.RepeatForever = false;
-    
-    if (config.Mode_Sound[1] == 2 and Sound_play[1]) // Tippbetrieb ?
-    {
-      I2SAudio.Stop(&Sound1);
-    }
-       
-    if (not Sound1.Playing and Sound_play[1])
-    {
-      Sound1.UnLoadWavFile();
-      Sound_play[1] = false;      
-    }    
-  } 
-  
-  if (Sound_on[2] or Sound_on_web[2])    // Spiele Sound 2
-  { 
-    if (not Sound_play[2])
-    {      
-      Sound_play[2] = true;
-      Sound2.LoadWavFile();
-      Sound2.Volume = config.Volumen_Sound[2];
-      if (config.Mode_Sound[2] == 1)            // Repeat ?
-      {
-        Sound2.RepeatForever  = true;
-      }
-      I2SAudio.Play(&Sound2);
-      Sound_on_web[2] = false;
-    }    
-  }
-  else
-  {
-    Sound2.RepeatForever = false;
-    
-    if (config.Mode_Sound[2] == 2 and Sound_play[2]) // Tippbetrieb ?
-    {
-      I2SAudio.Stop(&Sound2);
-    }
-       
-    if (not Sound2.Playing and Sound_play[2])
-    {
-      Sound2.UnLoadWavFile();
-      Sound_play[2] = false;      
-    }    
-  } 
 
-  if (Sound_on[3] or Sound_on_web[3])    // Spiele Sound 3
+  for (int i = 0; i < 8; i++)            // Sound 1-8
   {
-    if (not Sound_play[3])
-    {  
-      Sound_play[3] = true;   
-      Sound3.LoadWavFile();
-      Sound3.Volume = config.Volumen_Sound[3];
-      if (config.Mode_Sound[3] == 1)            // Repeat ?
+    Wav_Class &snd = *SoundSlot[i];
+    const int n = i + 1;                 // Index in Sound_on / Sound_play / config
+
+    if (Sound_on[n] or Sound_on_web[n])  // Spiele Sound n
+    {
+      if (not Sound_play[n])
       {
-        Sound3.RepeatForever  = true;
+        Sound_play[n] = true;
+        Sound_on_web[n] = false;
+        if (config.Sound_File[n + 2][0] != 0)   // Datei zugewiesen?
+        {
+          snd.LoadWavFile();
+          snd.Volume = config.Volumen_Sound[n];
+          if (config.Mode_Sound[n] == 1)        // Repeat ?
+          {
+            snd.RepeatForever = true;
+          }
+          if (snd.FileOK)                       // Datei konnte geoeffnet werden
+          {
+            I2SAudio.Play(&snd);
+          }
+        }
       }
-      I2SAudio.Play(&Sound3);
-      Sound_on_web[3] = false;      
+    }
+    else
+    {
+      snd.RepeatForever = false;
+
+      if (config.Mode_Sound[n] == 2 and Sound_play[n]) // Tippbetrieb ?
+      {
+        I2SAudio.Stop(&snd);
+      }
+
+      if (not snd.Playing and Sound_play[n])
+      {
+        snd.UnLoadWavFile();
+        Sound_play[n] = false;
+      }
     }
   }
-  else
-  {
-    Sound3.RepeatForever = false;
-    
-    if (config.Mode_Sound[3] == 2 and Sound_play[3]) // Tippbetrieb ?
-    {
-      I2SAudio.Stop(&Sound3);
-    }
-       
-    if (not Sound3.Playing and Sound_play[3])
-    {
-      Sound3.UnLoadWavFile();
-      Sound_play[3] = false;
-    }    
-  } 
-
-  if (Sound_on[4] or Sound_on_web[4])    // Spiele Sound 4
-  {
-    if (not Sound_play[4])
-    {      
-      Sound_play[4] = true;  
-      Sound4.LoadWavFile();
-      Sound4.Volume = config.Volumen_Sound[4];
-      if (config.Mode_Sound[4] == 1)            // Repeat ?
-      {
-        Sound4.RepeatForever  = true;
-      }
-      I2SAudio.Play(&Sound4);
-      Sound_on_web[4] = false;      
-    }
-  }
-  else
-  {
-    Sound4.RepeatForever = false;
-    
-    if (config.Mode_Sound[4] == 2 and Sound_play[4]) // Tippbetrieb ?
-    {
-      I2SAudio.Stop(&Sound4);
-    }
-       
-    if (not Sound4.Playing and Sound_play[4])
-    {
-      Sound4.UnLoadWavFile();
-      Sound_play[4] = false;
-    }    
-  }   
-
-  if (Sound_on[5] or Sound_on_web[5])    // Spiele Sound 5
-  {
-    if (not Sound_play[5])
-    {      
-      Sound_play[5] = true;  
-      Sound5.LoadWavFile();
-      Sound5.Volume = config.Volumen_Sound[5];
-      if (config.Mode_Sound[5] == 1)            // Repeat ?
-      {
-        Sound5.RepeatForever  = true;
-      }
-      I2SAudio.Play(&Sound5);
-      Sound_on_web[5] = false;      
-    }
-  }
-  else
-  {
-    Sound5.RepeatForever = false;
-    
-    if (config.Mode_Sound[5] == 2 and Sound_play[5]) // Tippbetrieb ?
-    {
-      I2SAudio.Stop(&Sound5);
-    }
-       
-    if (not Sound5.Playing and Sound_play[5])
-    {
-      Sound5.UnLoadWavFile();
-      Sound_play[5] = false;
-    }    
-  }  
-
-  if (Sound_on[6] or Sound_on_web[6])    // Spiele Sound 6
-  {
-    if (not Sound_play[6])
-    {      
-      Sound_play[6] = true;  
-      Sound6.LoadWavFile();
-      Sound6.Volume = config.Volumen_Sound[6];
-      if (config.Mode_Sound[6] == 1)            // Repeat ?
-      {
-        Sound6.RepeatForever  = true;
-      }
-      I2SAudio.Play(&Sound6);
-      Sound_on_web[6] = false;      
-    }
-  }
-  else
-  {
-    Sound6.RepeatForever = false;
-    
-    if (config.Mode_Sound[6] == 2 and Sound_play[6]) // Tippbetrieb ?
-    {
-      I2SAudio.Stop(&Sound6);
-    }
-       
-    if (not Sound6.Playing and Sound_play[6])
-    {
-      Sound6.UnLoadWavFile();
-      Sound_play[6] = false;
-    }    
-  }  
-
-  if (Sound_on[7] or Sound_on_web[7])    // Spiele Sound 7
-  {
-    if (not Sound_play[7])
-    {      
-      Sound_play[7] = true;  
-      Sound7.LoadWavFile();
-      Sound7.Volume = config.Volumen_Sound[7];
-      if (config.Mode_Sound[7] == 1)            // Repeat ?
-      {
-        Sound7.RepeatForever  = true;
-      }
-      I2SAudio.Play(&Sound7);
-      Sound_on_web[7] = false;      
-    }
-  }
-  else
-  {
-    Sound7.RepeatForever = false;
-    
-    if (config.Mode_Sound[7] == 2 and Sound_play[7]) // Tippbetrieb ?
-    {
-      I2SAudio.Stop(&Sound7);
-    }
-        
-    if (not Sound7.Playing and Sound_play[7])
-    {
-      Sound7.UnLoadWavFile();
-      Sound_play[7] = false;
-    }    
-  }  
-
-  if (Sound_on[8] or Sound_on_web[8])    // Spiele Sound 8
-  {
-    if (not Sound_play[8])
-    {      
-      Sound_play[8] = true;  
-      Sound8.LoadWavFile();
-      Sound8.Volume = config.Volumen_Sound[8];
-      if (config.Mode_Sound[8] == 1)            // Repeat ?
-      {
-        Sound8.RepeatForever  = true;
-      }
-      I2SAudio.Play(&Sound8);
-      Sound_on_web[8] = false;      
-    }
-  }
-  else
-  {
-    Sound8.RepeatForever = false;
-
-    if (config.Mode_Sound[8] == 2 and Sound_play[8]) // Tippbetrieb ?
-    {
-      I2SAudio.Stop(&Sound8);
-    }
-    
-    if (not Sound8.Playing and Sound_play[8])
-    {
-      Sound8.UnLoadWavFile();
-      Sound_play[8] = false;
-    }    
-  }    
 
   if (Sound_on[0] == true && !Sound_on_Motor_state && config.engine_on_toggle) {
     Sound_on_Motor = !Sound_on_Motor; // Toggle Motor Sound On
@@ -630,33 +444,33 @@ void loop()
   }	  
 
    switch (engine_State) {       // Motor Schrittkette
-    case OFF:  
+    case OFF:
       if (Sound_play[0])
       {
         Sound_start.Volume = config.Volumen_Sound[0];
-        I2SAudio.Play(&Sound_start);
+        if (Sound_start.FileOK) I2SAudio.Play(&Sound_start);
         engine_State = STARTING;
       }
       break;
     case STARTING:
       if (not Sound_start.Playing)
-      {  
+      {
         throttle = 0;
         last_throttle = 0;
         Sound_loop.RepeatForever = true;
         Sound_loop.Volume = config.Volumen_Sound[0];
-        I2SAudio.Play(&Sound_loop);
+        if (Sound_loop.FileOK) I2SAudio.Play(&Sound_loop);
         engine_State = RUNNING;
-      }  
+      }
       break;
-    case RUNNING:  
+    case RUNNING:
       if (not Sound_play[0])
       {
         throttle = 0;
         if (last_throttle == 0)
         {
           Sound_loop.RepeatForever = false;
-          I2SAudio.StopAllSounds();
+          I2SAudio.Stop(&Sound_loop);    // nur Motor-Loop stoppen, Effekt-Sounds laufen weiter
           engine_State = STOPPING;
         }
       }
@@ -666,10 +480,10 @@ void loop()
       {
         Sound_loop.RepeatForever = false;
         Sound_shut.Volume = config.Volumen_Sound[0];
-        I2SAudio.Play(&Sound_shut);
+        if (Sound_shut.FileOK) I2SAudio.Play(&Sound_shut);
         engine_State = OFF;
-      }  
-      break;  
+      }
+      break;
   }
 
   // Geschwindigkeit Rampe und Sound Anpassung
@@ -719,17 +533,9 @@ void Config() {
     }
     else if (config.Source_Start_Sound[x] < 50)  //PWM Pin L
     {
-      switch (config.Source_Start_Sound[x]-40) {
-        case 0: attachInterrupt(digitalPinToInterrupt(Input_Pin[0]), ISR_PWM_0, CHANGE); break;
-        case 1: attachInterrupt(digitalPinToInterrupt(Input_Pin[1]), ISR_PWM_1, CHANGE); break;
-        case 2: attachInterrupt(digitalPinToInterrupt(Input_Pin[2]), ISR_PWM_2, CHANGE); break;
-        case 3: attachInterrupt(digitalPinToInterrupt(Input_Pin[3]), ISR_PWM_3, CHANGE); break;
-        case 4: attachInterrupt(digitalPinToInterrupt(Input_Pin[4]), ISR_PWM_4, CHANGE); break;
-        case 5: attachInterrupt(digitalPinToInterrupt(Input_Pin[5]), ISR_PWM_5, CHANGE); break;
-      }        
-      //sei();  // Interrupts freigeben
-      duration = PWM_pulse_width[config.Source_Start_Sound[x]-40];
-      if (duration < 2600) // PWM OK?  
+      pwmAttach(config.Source_Start_Sound[x]-40);   // nur falls ueber Webseite neu gewaehlt
+      duration = pwmPulse(config.Source_Start_Sound[x]-40);
+      if (duration > 0) // PWM OK?
       {
         duration = map(duration, config.PWM_scale_min , config.PWM_scale_max , 0, 100); //PWM scalieren von 0-100
         Source_Start_Sound_OK[x] = true;      
@@ -745,17 +551,9 @@ void Config() {
     }  
     else if (config.Source_Start_Sound[x] < 60)  //PWM Pin H
     {
-      switch (config.Source_Start_Sound[x]-50) {
-        case 0: attachInterrupt(digitalPinToInterrupt(Input_Pin[0]), ISR_PWM_0, CHANGE); break;
-        case 1: attachInterrupt(digitalPinToInterrupt(Input_Pin[1]), ISR_PWM_1, CHANGE); break;
-        case 2: attachInterrupt(digitalPinToInterrupt(Input_Pin[2]), ISR_PWM_2, CHANGE); break;
-        case 3: attachInterrupt(digitalPinToInterrupt(Input_Pin[3]), ISR_PWM_3, CHANGE); break;
-        case 4: attachInterrupt(digitalPinToInterrupt(Input_Pin[4]), ISR_PWM_4, CHANGE); break;
-        case 5: attachInterrupt(digitalPinToInterrupt(Input_Pin[5]), ISR_PWM_5, CHANGE); break;
-      }        
-      //sei();  // Interrupts freigeben
-      duration = PWM_pulse_width[config.Source_Start_Sound[x]-50];
-      if (duration < 2600) // PWM OK?  
+      pwmAttach(config.Source_Start_Sound[x]-50);   // nur falls ueber Webseite neu gewaehlt
+      duration = pwmPulse(config.Source_Start_Sound[x]-50);
+      if (duration > 0) // PWM OK?
       {
         duration = map(duration, config.PWM_scale_min , config.PWM_scale_max , 0, 100); //PWM scalieren von 0-100
         Source_Start_Sound_OK[x] = true;  
@@ -813,21 +611,24 @@ void Config() {
   
   if (config.Source_Speed_Sound_0 < 20)  //SBUS Input 
   {
-    throttle = map(channel_output[config.Source_Speed_Sound_0], 82, 1900, 0, 100);
+    throttle = constrain(map(channel_output[config.Source_Speed_Sound_0], 82, 1900, 0, 100), 0, 100);
   }
-  else //PWM
+  else if (config.Source_Speed_Sound_0 < 26) //PWM
   {
-    switch (config.Source_Speed_Sound_0-20) {
-      case 0: attachInterrupt(digitalPinToInterrupt(Input_Pin[0]), ISR_PWM_0, CHANGE); break;
-      case 1: attachInterrupt(digitalPinToInterrupt(Input_Pin[1]), ISR_PWM_1, CHANGE); break;
-      case 2: attachInterrupt(digitalPinToInterrupt(Input_Pin[2]), ISR_PWM_2, CHANGE); break;
-      case 3: attachInterrupt(digitalPinToInterrupt(Input_Pin[3]), ISR_PWM_3, CHANGE); break;
-      case 4: attachInterrupt(digitalPinToInterrupt(Input_Pin[4]), ISR_PWM_4, CHANGE); break;
-      case 5: attachInterrupt(digitalPinToInterrupt(Input_Pin[5]), ISR_PWM_5, CHANGE); break;
-    }        
-    //sei();  // enable interrupts
-    duration = PWM_pulse_width[config.Source_Speed_Sound_0-20];
-    throttle = map(duration, config.PWM_scale_min , config.PWM_scale_max , 0, 100); //PWM scalieren von 0-100
+    pwmAttach(config.Source_Speed_Sound_0-20);   // nur falls ueber Webseite neu gewaehlt
+    duration = pwmPulse(config.Source_Speed_Sound_0-20);
+    if (duration > 0) // PWM OK?
+    {
+      throttle = constrain(map(duration, config.PWM_scale_min , config.PWM_scale_max , 0, 100), 0, 100); //PWM scalieren von 0-100
+    }
+    else
+    {
+      throttle = config.throttle_mode ? 50 : 0;  // kein Signal -> Neutral / Standgas
+    }
+  }
+  else // Deaktiviert (999)
+  {
+    throttle = 0;
   }
 
   if (config.throttle_mode) //vor und Zurück
@@ -866,24 +667,108 @@ float floatMap(float x, float in_min, float in_max, float out_min, float out_max
 }
 
 // ======== SD Card Init  =======================================
+// SD-Karte gesteckt -> WAV-Dateien von der SD, sonst vom LittleFS (interner Flash)
+bool sdCardActive = false;    // true = SD-Karte wird benutzt, false = LittleFS
+
 void SDCardInit()
 {
   pinMode(SD_CS, OUTPUT);
   digitalWrite(SD_CS, HIGH); // SD-Karte auswählen, muss GPIO 5 verwenden (ESP32 )
-  if (!SD.begin(SD_CS))
+  // Parameter: CS-Pin, SPI-Instanz, Frequenz, Mountpoint ("/sd"), Max. Dateien
+  // Max. Dateien: 11 Sounds gleichzeitig + 1 fuer Upload/Download/Pruefung
+  // Zuerst schnell (20 MHz, noetig fuer mehrere Sounds / hohe Motordrehzahl), sonst 4 MHz als Rueckfall
+  if (SD.begin(SD_CS, SPI, 20000000, "/sd", SOUND_FILE_COUNT + 1))
   {
-    Serial.println("Fehler beim Lesen der SD-Karte!");
-    //while (true)
-      ; // Programm Ende
+    Serial.println("SD-Karte mit 20 MHz");
+    sdCardActive = true;
+  }
+  else
+  {
+    SD.end();
+    if (SD.begin(SD_CS, SPI, 4000000, "/sd", SOUND_FILE_COUNT + 1))
+    {
+      Serial.println("SD-Karte mit 4 MHz (Rueckfall) - bei Aussetzern Karte/Verkabelung pruefen");
+      sdCardActive = true;
+    }
+    else
+    {
+      SD.end();
+    }
+  }
+
+  if (sdCardActive && SD.cardType() == CARD_NONE)   // Sicherheitshalber: Mount ok, aber keine Karte
+  {
+    SD.end();
+    sdCardActive = false;
+  }
+
+  if (sdCardActive)
+  {
+    I2S_AudioFS = &SD;
+    return;
+  }
+
+  // Keine SD-Karte -> LittleFS (Partition "spiffs"), beim ersten Start wird formatiert
+  Serial.println("Keine SD-Karte - verwende LittleFS (interner Flash)");
+  I2S_AudioFS = &LittleFS;
+  if (!LittleFS.begin(true, "/littlefs", SOUND_FILE_COUNT + 1))
+  {
+    Serial.println("Fehler: LittleFS konnte nicht gemountet werden!");
   }
 }
 
 // ======== LoadFiles  =======================================
+// Motor-Sounds (Start/Loop/Shutdown) bleiben dauerhaft geoeffnet
 void LoadFiles()
 {
-  Sound_loop.LoadWavFile();
-  Sound_shut.LoadWavFile();
-  Sound_start.LoadWavFile();
+  for (int i = 0; i < 3; i++)
+  {
+    SoundObj[i]->FileOK = false;
+    if (config.Sound_File[i][0] != 0)
+    {
+      SoundObj[i]->LoadWavFile();
+    }
+  }
+}
+
+// ======== Sound-Dateien: nichts spielt gerade?  =======================================
+bool soundsIdle()
+{
+  if (engine_State != OFF) return false;
+  for (int i = 0; i < SOUND_FILE_COUNT; i++)
+  {
+    if (SoundObj[i]->Playing) return false;
+  }
+  for (int n = 1; n <= 8; n++)
+  {
+    if (Sound_play[n]) return false;
+  }
+  return true;
+}
+
+// Alle Dateien schliessen (vor Upload / Loeschen auf der SD). false = es spielt gerade etwas.
+bool releaseSoundFiles()
+{
+  if (!soundsIdle()) return false;
+  for (int i = 0; i < SOUND_FILE_COUNT; i++)
+  {
+    SoundObj[i]->UnLoadWavFile();
+    SoundObj[i]->FileOK = false;
+  }
+  reloadSounds = true;      // danach neu zuordnen
+  return true;
+}
+
+// Dateinamen aus der Config uebernehmen und Motor-Sounds neu laden
+void applySoundFiles()
+{
+  for (int i = 0; i < SOUND_FILE_COUNT; i++)
+  {
+    SoundObj[i]->UnLoadWavFile();
+    SoundObj[i]->FileOK = false;
+    SoundObj[i]->FileName = config.Sound_File[i];
+  }
+  LoadFiles();
 }
 
 // ======== Rampe Throttle  =======================================
@@ -1076,16 +961,9 @@ void ebenenFunction() {
   }
   else if (config.Source_Ebenen_Um_Kanal < 30) //PWM
   {
-    switch (config.Source_Ebenen_Um_Kanal-20) {
-      case 0: attachInterrupt(digitalPinToInterrupt(Input_Pin[0]), ISR_PWM_0, CHANGE); break;
-      case 1: attachInterrupt(digitalPinToInterrupt(Input_Pin[1]), ISR_PWM_1, CHANGE); break;
-      case 2: attachInterrupt(digitalPinToInterrupt(Input_Pin[2]), ISR_PWM_2, CHANGE); break;
-      case 3: attachInterrupt(digitalPinToInterrupt(Input_Pin[3]), ISR_PWM_3, CHANGE); break;
-      case 4: attachInterrupt(digitalPinToInterrupt(Input_Pin[4]), ISR_PWM_4, CHANGE); break;
-      case 5: attachInterrupt(digitalPinToInterrupt(Input_Pin[5]), ISR_PWM_5, CHANGE); break;
-    }        
-    //sei();  // enable interrupts
-    Source_Ebenen_Um_Kanal_wert = map(PWM_pulse_width[config.Source_Ebenen_Um_Kanal], 938, 2063, 0, 100);
+    pwmAttach(config.Source_Ebenen_Um_Kanal-20);   // nur falls ueber Webseite neu gewaehlt
+    int pulse = pwmPulse(config.Source_Ebenen_Um_Kanal - 20);
+    if (pulse > 0) Source_Ebenen_Um_Kanal_wert = constrain(map(pulse, 938, 2063, 0, 100), 0, 100);
   }
 
   if (config.Source_Ebenen_Kanal < 20)  //SBUS Input 
@@ -1094,19 +972,12 @@ void ebenenFunction() {
   }
   else if (config.Source_Ebenen_Kanal < 30) //PWM
   {
-    switch (config.Source_Ebenen_Kanal-20) {
-      case 0: attachInterrupt(digitalPinToInterrupt(Input_Pin[0]), ISR_PWM_0, CHANGE); break;
-      case 1: attachInterrupt(digitalPinToInterrupt(Input_Pin[1]), ISR_PWM_1, CHANGE); break;
-      case 2: attachInterrupt(digitalPinToInterrupt(Input_Pin[2]), ISR_PWM_2, CHANGE); break;
-      case 3: attachInterrupt(digitalPinToInterrupt(Input_Pin[3]), ISR_PWM_3, CHANGE); break;
-      case 4: attachInterrupt(digitalPinToInterrupt(Input_Pin[4]), ISR_PWM_4, CHANGE); break;
-      case 5: attachInterrupt(digitalPinToInterrupt(Input_Pin[5]), ISR_PWM_5, CHANGE); break;
-    }        
-    //sei();  // enable interrupts
-    Source_Ebenen_Kanal_wert = map(PWM_pulse_width[config.Source_Ebenen_Kanal], 938, 2063, 0, 100);
+    pwmAttach(config.Source_Ebenen_Kanal-20);   // nur falls ueber Webseite neu gewaehlt
+    int pulse = pwmPulse(config.Source_Ebenen_Kanal - 20);
+    if (pulse > 0) Source_Ebenen_Kanal_wert = constrain(map(pulse, 938, 2063, 0, 100), 0, 100);
   }
     
-  Source_Ebenen_Um_Kanal_wert = (Source_Ebenen_Um_Kanal_wert) / 33;     // Wert 0-2
+  Source_Ebenen_Um_Kanal_wert = constrain(Source_Ebenen_Um_Kanal_wert / 33, 0, 2);     // Wert 0-2
   //Source_Ebenen_Kanal_wert = ((Source_Ebenen_Kanal_wert * 10) / 125);   // Wert 0-8
 
   if (Source_Ebenen_Kanal_wert < 6)  // Wert 0

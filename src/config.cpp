@@ -1,4 +1,5 @@
 #include "config.h"
+#include <string.h>
 
 // Globale Instanz
 ConfigData config;
@@ -6,8 +7,25 @@ ConfigData config;
  // Software Version
 extern uint16_t Version; 
 
+// ======== Standard-Dateinamen (wie bei den alten festen Namen) ===========
+static const char* const DEFAULT_SOUND_FILES[SOUND_FILE_COUNT] = {
+  "/start.wav", "/loop.wav", "/shut.wav",
+  "/sound1.wav", "/sound2.wav", "/sound3.wav", "/sound4.wav",
+  "/sound5.wav", "/sound6.wav", "/sound7.wav", "/sound8.wav"
+};
+
+void Reset_files() {
+  for (int i = 0; i < SOUND_FILE_COUNT; i++) {
+    strlcpy(config.Sound_File[i], DEFAULT_SOUND_FILES[i], FILE_NAME_LEN);
+  }
+}
+
 // ======== Werkseinstellungen  =======================================
 void Reset_all() {
+  Reset_files();
+  config.Mode_Sound[0] = 0;
+  config.Hardware_Config = 0;
+
   config.Source_Start_Sound[0] = 999;
   config.Source_Start_Sound[1] = 999;
   config.Source_Start_Sound[2] = 999;
@@ -163,6 +181,7 @@ void set_pin() {
   config.Source_Start_Sound[1] = 62;
   config.Source_Start_Sound[2] = 63;
   config.Source_Start_Sound[3] = 64;
+  config.Source_Start_Sound[4] = 65;
   config.Source_Start_Sound[5] = 999;
   config.Source_Start_Sound[6] = 999;
   config.Source_Start_Sound[7] = 999;
@@ -212,6 +231,11 @@ void loadConfig() {
   if (config.version != Version) {
     Serial.println("EEPROM-Version passt nicht – Werkseinstellungen werden geladen.");
     Reset_all();
+  }
+
+  // Dateinamen immer sicher terminieren
+  for (int i = 0; i < SOUND_FILE_COUNT; i++) {
+    config.Sound_File[i][FILE_NAME_LEN - 1] = 0;
   }
 
   EEPROM.end();

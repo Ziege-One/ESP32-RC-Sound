@@ -3,6 +3,10 @@
 
 #include <EEPROM.h>
 
+// Sound-Dateien: Index 0 = Motor Start, 1 = Motor Loop, 2 = Motor Shutdown, 3..10 = Sound 1..8
+#define SOUND_FILE_COUNT 11
+#define FILE_NAME_LEN    40   // inkl. fuehrendem "/" und Null-Terminator
+
 // Struktur für alle konfigurierbaren Parameter
 struct ConfigData {
   uint16_t version;               // ← Versionskennung
@@ -26,6 +30,7 @@ struct ConfigData {
   int Hardware_Config;            // Hardware Config
   int PWM_scale_min;              // PWM min Wert Scalierung
   int PWM_scale_max;              // PWM max Wert Scalierung
+  char Sound_File[SOUND_FILE_COUNT][FILE_NAME_LEN]; // Dateiname je Funktion (leer = kein Sound)
 };
 
 // Globale Instanz der Konfiguration
@@ -35,6 +40,7 @@ extern ConfigData config;
 void loadConfig();
 void saveConfig();
 void Reset_all();
+void Reset_files();
 void set_sbus();
 void set_pwm();
 void set_pin(); 
